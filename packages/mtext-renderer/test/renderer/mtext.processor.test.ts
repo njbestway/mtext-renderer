@@ -102,6 +102,7 @@ import {
 const TOKEN_WORD = 1
 const TOKEN_STACK = 2
 const TOKEN_SPACE = 3
+const TOKEN_TABULATOR = 5
 const TOKEN_NEW_PARAGRAPH = 6
 const TOKEN_PROPERTIES_CHANGED = 9
 
@@ -110,7 +111,12 @@ type FakeFontType = 'mesh' | 'shx'
 function createProcessor(
   fontType: FakeFontType = 'mesh',
   optionsOverride: Partial<MTextFormatOptions> = {},
-  fontScaleFactor = 1
+  fontScaleFactor = 1,
+  /**
+   * When set, `getCharShape(' ')` returns a space whose width is
+   * `fontSize * spaceWidthFactor` instead of falling back to the type default.
+   */
+  spaceWidthFactor?: number
 ) {
   const style: TextStyle = {
     name: 'default',
@@ -146,11 +152,24 @@ function createProcessor(
   }
 
   const fontManager = {
-    getFontScaleFactor: () => fontScaleFactor,
-    getFontType: () => fontType,
+    getFontScaleFactor: (name?: string) =>
+      typeof name === 'string' && name.toLowerCase() === 'romans'
+        ? 1.2
+        : fontScaleFactor,
+    getFontType: (name?: string) =>
+      typeof name === 'string' && name.toLowerCase() === 'romans'
+        ? ('shx' as const)
+        : fontType,
     findAndReplaceFont: (name: string) => name,
-    getCharShape: (char: string) => {
-      if (!char || char === ' ') return undefined
+    getCharShape: (char: string, _font?: string, fontSize = 24) => {
+      if (!char) return undefined
+      if (char === ' ') {
+        if (spaceWidthFactor == null) return undefined
+        return {
+          width: fontSize * spaceWidthFactor,
+          toGeometry: () => new THREE.ShapeGeometry(new THREE.Shape())
+        }
+      }
       return {
         width: 1,
         toGeometry: () => {
@@ -609,6 +628,54 @@ describe('MTextProcessor format state', () => {
     expect(processor.hOffset).toBeCloseTo(24 * 0.3, 6)
   })
 
+  it('measures blankWidth at scaled glyph size (fontScaleFactor included)', () => {
+    const scale = 0.75
+    const spaceFactor = 0.4
+    const { processor, options } = createProcessor(
+      'mesh',
+      {},
+      scale,
+      spaceFactor
+    )
+
+    const expected = options.fontSize! * scale * spaceFactor
+    expect(getCurrentContext(processor).blankWidth).toBeCloseTo(expected, 6)
+
+    processor.processText([{ type: TOKEN_SPACE, ctx: null, data: null }] as any)
+    expect(processor.hOffset).toBeCloseTo(expected, 6)
+  })
+
+  it('remeasures blankWidth when \\f switches to a font with a different scale', () => {
+    const scale = 0.75
+    const spaceFactor = 0.4
+    const { processor, options } = createProcessor(
+      'mesh',
+      {},
+      scale,
+      spaceFactor
+    )
+
+    processor.processText([
+      {
+        type: TOKEN_PROPERTIES_CHANGED,
+        ctx: null,
+        data: {
+          command: 'F',
+          changes: {
+            fontFace: { family: 'romans', style: 'Regular', weight: 400 }
+          },
+          depth: 1
+        }
+      },
+      { type: TOKEN_SPACE, ctx: null, data: null }
+    ] as any)
+
+    // romans mock scale is 1.2; space width follows that scaled size
+    const expected = options.fontSize! * 1.2 * spaceFactor
+    expect(getCurrentContext(processor).blankWidth).toBeCloseTo(expected, 6)
+    expect(processor.hOffset).toBeCloseTo(expected, 6)
+  })
+
   it('accumulates vertical offset and height for consecutive empty lines', () => {
     const { processor } = createProcessor('mesh')
 
@@ -1013,5 +1080,152 @@ describe('MTextProcessor format state', () => {
     expect(lookedUp.every(char => char === '😀')).toBe(true)
     expect(lookedUp).not.toContain('\uD83D')
     expect(lookedUp).not.toContain('\uDE00')
+  })
+})
+
+describe('MTextProcessor paragraph tabs / TABULATOR', () => {
+  const paragraphToken = (paragraph: Record<string, unknown>) => ({
+    type: TOKEN_PROPERTIES_CHANGED,
+    ctx: null,
+    data: {
+      command: 'p',
+      changes: { paragraph },
+      depth: 1
+    }
+  })
+
+  it('jumps to the default left stop at 4 × fontSize', () => {
+    // Fake glyphs are 1 wide; defaultFontSize is 24 → first default stop = 96.
+    const { processor } = createProcessor('mesh', { collectCharBoxes: true })
+
+    const obj = processor.processText([
+      { type: TOKEN_TABULATOR, ctx: null, data: null },
+      { type: TOKEN_WORD, ctx: null, data: 'A' }
+    ] as any)
+
+    const boxes = getAllCharBoxes(obj)
+    const a = boxes.find(entry => entry.char === 'A')!
+    expect(a.box.min.x).toBeCloseTo(96, 5)
+    expect(processor.hOffset).toBeCloseTo(97, 5)
+  })
+
+  it('uses custom left tab stops from paragraph.tabs', () => {
+    const { processor } = createProcessor('mesh', { collectCharBoxes: true })
+
+    const obj = processor.processText([
+      paragraphToken({ tabs: [2, 5] }),
+      { type: TOKEN_WORD, ctx: null, data: 'ab' },
+      { type: TOKEN_TABULATOR, ctx: null, data: null },
+      { type: TOKEN_WORD, ctx: null, data: 'X' },
+      { type: TOKEN_TABULATOR, ctx: null, data: null },
+      { type: TOKEN_WORD, ctx: null, data: 'Y' }
+    ] as any)
+
+    const boxes = getAllCharBoxes(obj)
+    const x = boxes.find(entry => entry.char === 'X')!
+    const y = boxes.find(entry => entry.char === 'Y')!
+    // tabs 2×24=48 and 5×24=120
+    expect(x.box.min.x).toBeCloseTo(48, 5)
+    expect(y.box.min.x).toBeCloseTo(120, 5)
+  })
+
+  it('hanging list: indent + left + tab aligns body under left margin', () => {
+    // AutoCAD-style \pxi-3,l4t4;1.^Iitem — indent −3, left 4, left tab at 4×height.
+    const { processor } = createProcessor('mesh', { collectCharBoxes: true })
+
+    const obj = processor.processText([
+      paragraphToken({ indent: -3, left: 4, tabs: [4] }),
+      { type: TOKEN_WORD, ctx: null, data: '1.' },
+      { type: TOKEN_TABULATOR, ctx: null, data: null },
+      { type: TOKEN_WORD, ctx: null, data: 'item' }
+    ] as any)
+
+    const boxes = getAllCharBoxes(obj)
+    const one = boxes.find(entry => entry.char === '1')!
+    const i = boxes.find(entry => entry.char === 'i')!
+    // After left-align shift by leftMargin (96): label sits at indent (−72)+margin.
+    expect(one.box.min.x).toBeCloseTo(24, 5)
+    // Body starts at left margin after the tab.
+    expect(i.box.min.x).toBeCloseTo(96, 5)
+    expect(processor.hOffset).toBeCloseTo(4, 5)
+  })
+
+  it('right-aligns the following field to the tab stop', () => {
+    // "r5" → stop at 120; field "abc" width 3 → pen at 117.
+    const { processor } = createProcessor('mesh', { collectCharBoxes: true })
+
+    const obj = processor.processText([
+      paragraphToken({ tabs: ['r5'] }),
+      { type: TOKEN_TABULATOR, ctx: null, data: null },
+      { type: TOKEN_WORD, ctx: null, data: 'abc' }
+    ] as any)
+
+    const boxes = getAllCharBoxes(obj)
+    const a = boxes.find(entry => entry.char === 'a')!
+    const c = boxes.find(entry => entry.char === 'c')!
+    expect(a.box.min.x).toBeCloseTo(117, 5)
+    expect(c.box.max.x).toBeCloseTo(120, 5)
+    expect(processor.hOffset).toBeCloseTo(120, 5)
+  })
+
+  it('center-aligns the following field on the tab stop', () => {
+    // "c5" → stop at 120; field "ab" width 2 → pen at 119.
+    const { processor } = createProcessor('mesh', { collectCharBoxes: true })
+
+    const obj = processor.processText([
+      paragraphToken({ tabs: ['c5'] }),
+      { type: TOKEN_TABULATOR, ctx: null, data: null },
+      { type: TOKEN_WORD, ctx: null, data: 'ab' }
+    ] as any)
+
+    const boxes = getAllCharBoxes(obj)
+    const a = boxes.find(entry => entry.char === 'a')!
+    const b = boxes.find(entry => entry.char === 'b')!
+    expect(a.box.min.x).toBeCloseTo(119, 5)
+    expect(b.box.max.x).toBeCloseTo(121, 5)
+    expect(processor.hOffset).toBeCloseTo(121, 5)
+  })
+
+  it('right-aligns using inline width factor inside the tab field', () => {
+    // Look-ahead must apply \W2 so field "ab" measures as 4, not 2.
+    // "r5" → stop at 120; field width 4 → start at 116.
+    const { processor } = createProcessor('mesh', { collectCharBoxes: true })
+
+    const obj = processor.processText([
+      paragraphToken({ tabs: ['r5'] }),
+      { type: TOKEN_TABULATOR, ctx: null, data: null },
+      {
+        type: TOKEN_PROPERTIES_CHANGED,
+        ctx: null,
+        data: {
+          command: 'W',
+          changes: { widthFactor: { value: 2, isRelative: false } },
+          depth: 1
+        }
+      },
+      { type: TOKEN_WORD, ctx: null, data: 'ab' }
+    ] as any)
+
+    const boxes = getAllCharBoxes(obj)
+    const a = boxes.find(entry => entry.char === 'a')!
+    const b = boxes.find(entry => entry.char === 'b')!
+    expect(a.box.min.x).toBeCloseTo(116, 5)
+    expect(b.box.max.x).toBeCloseTo(120, 5)
+    expect(processor.hOffset).toBeCloseTo(120, 5)
+  })
+
+  it('empty paragraph.tabs clears custom stops back to defaults', () => {
+    const { processor } = createProcessor('mesh', { collectCharBoxes: true })
+
+    const obj = processor.processText([
+      paragraphToken({ tabs: [2] }),
+      paragraphToken({ tabs: [] }),
+      { type: TOKEN_TABULATOR, ctx: null, data: null },
+      { type: TOKEN_WORD, ctx: null, data: 'Z' }
+    ] as any)
+
+    const boxes = getAllCharBoxes(obj)
+    const z = boxes.find(entry => entry.char === 'Z')!
+    expect(z.box.min.x).toBeCloseTo(96, 5)
   })
 })
