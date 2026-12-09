@@ -244,6 +244,22 @@ describe('FontManager', () => {
         hasBigFont: true
       })
     ).toBe('simsun')
+    // Bare TrueType family names (e.g. `\fYouYuan|b0|i0|c134|p49;`) must stay
+    // on mesh even when the text style carries a Big Font — otherwise the
+    // hasBigFont SHX hint picks hztxt and the run looks like a different face.
+    expect(
+      FontManager.instance.findAndReplaceFont('YouYuan', {
+        preferredType: 'mesh',
+        hasBigFont: true
+      })
+    ).toBe('simsun')
+    // Without the mesh preference, hasBigFont still forces SHX (legacy style
+    // primary faces such as extension-stripped `txt8`).
+    expect(
+      FontManager.instance.findAndReplaceFont('YouYuan', {
+        hasBigFont: true
+      })
+    ).toBe('hztxt')
   })
 
   it('finds fonts by name, strips common font extensions, and records misses', () => {
@@ -331,9 +347,9 @@ describe('FontManager', () => {
     manager.loadedFontMap.set('simsun', simsun)
     manager.loadedFontMap.set('hztxt', hztxt)
 
-    expect(
-      FontManager.instance.getCharShapeFromDefaults('中', 12, 'shx')
-    ).toBe(shxShape)
+    expect(FontManager.instance.getCharShapeFromDefaults('中', 12, 'shx')).toBe(
+      shxShape
+    )
     expect(hztxt.getCharShape).toHaveBeenCalledWith('中', 12)
     expect(simsun.getCharShape).not.toHaveBeenCalled()
 
@@ -362,9 +378,9 @@ describe('FontManager', () => {
     manager.loadedFontMap.set('simsun', simsun)
     manager.loadedFontMap.set('hztxt', hztxt)
 
-    expect(
-      FontManager.instance.getCharShapeFromDefaults('中', 12, 'shx')
-    ).toBe(meshShape)
+    expect(FontManager.instance.getCharShapeFromDefaults('中', 12, 'shx')).toBe(
+      meshShape
+    )
     expect(hztxt.getCharShape).toHaveBeenCalledWith('中', 12)
     expect(simsun.getCharShape).toHaveBeenCalledWith('中', 12)
   })
@@ -1048,8 +1064,7 @@ describe('FontManager', () => {
       data: buffer
     })
 
-    const program =
-      await FontManager.instance.getCachedMeshFontProgram('楷体')
+    const program = await FontManager.instance.getCachedMeshFontProgram('楷体')
 
     expect(FontCacheManager.instance.find).toHaveBeenCalledWith('楷体')
     expect(program).toBe(buffer)
@@ -1058,11 +1073,9 @@ describe('FontManager', () => {
   it('persists mesh font programs to IndexedDB without loading for rendering', async () => {
     const buffer = new ArrayBuffer(16)
 
-    await FontManager.instance.persistMeshFontProgram(
-      buffer,
-      'arial.ttf',
-      ['Arial']
-    )
+    await FontManager.instance.persistMeshFontProgram(buffer, 'arial.ttf', [
+      'Arial'
+    ])
 
     expect(FontCacheManager.instance.set).toHaveBeenCalledWith('arial', {
       name: 'arial',
@@ -1111,5 +1124,66 @@ describe('FontManager', () => {
 
     expect(FontCacheManager.instance.find).not.toHaveBeenCalled()
     expect(program).toBeUndefined()
+  })
+})
+
+describe('FontManager.needsFallbackFor', () => {
+  afterEach(() => {
+    FontManager.instance.release()
+    vi.clearAllMocks()
+  })
+
+  it('returns false for ASCII-only text without consulting fonts', () => {
+    const manager = FontManager.instance as any
+    const font = createFakeFont()
+    manager.loadedFontMap.set('txt', font)
+
+    expect(manager.needsFallbackFor('Hello 123', ['txt'])).toBe(false)
+    expect(font.hasChar).not.toHaveBeenCalled()
+  })
+
+  it('returns false when the named faces cover every non-ASCII character', () => {
+    const manager = FontManager.instance as any
+    manager.loadedFontMap.set(
+      'gbcbig',
+      createFakeFont({ hasChar: vi.fn().mockReturnValue(true) })
+    )
+
+    expect(manager.needsFallbackFor('图层 A', ['txt', 'gbcbig'])).toBe(false)
+  })
+
+  it('returns true when a non-ASCII character is not covered', () => {
+    const manager = FontManager.instance as any
+    manager.loadedFontMap.set(
+      'txt',
+      createFakeFont({ hasChar: vi.fn((char: string) => char === 'é') })
+    )
+
+    expect(manager.needsFallbackFor('café', ['txt'])).toBe(false)
+    expect(manager.needsFallbackFor('café 图', ['txt'])).toBe(true)
+  })
+
+  it('returns true when the named face is not loaded', () => {
+    const manager = FontManager.instance as any
+    expect(manager.needsFallbackFor('图', ['missing'])).toBe(true)
+  })
+
+  it('ignores characters skipped by skipChar (symbol literals)', () => {
+    const manager = FontManager.instance as any
+    manager.loadedFontMap.set(
+      'txt',
+      createFakeFont({ hasChar: vi.fn().mockReturnValue(false) })
+    )
+
+    expect(
+      manager.needsFallbackFor('∅°±', ['txt'], {
+        skipChar: (char: string) => '∅°±'.includes(char)
+      })
+    ).toBe(false)
+    expect(
+      manager.needsFallbackFor('∅图', ['txt'], {
+        skipChar: (char: string) => char === '∅'
+      })
+    ).toBe(true)
   })
 })
